@@ -1,0 +1,43 @@
+{
+	admin off
+	default_sni {$CADDY_DEFAULT_SNI:localhost}
+}
+
+(marketalert_default_tls) {
+	encode zstd gzip
+}
+
+(marketalert_public_ip_tls) {
+	import marketalert_default_tls
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+		}
+	}
+}
+
+{$CADDY_SITE:http://localhost:8080} {
+	import {$CADDY_TLS_MODE:marketalert_default_tls}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		X-Frame-Options "DENY"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
+
+	handle /api/* {
+		request_body {
+			max_size 32KB
+		}
+		reverse_proxy marketalert-api-private:8000
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

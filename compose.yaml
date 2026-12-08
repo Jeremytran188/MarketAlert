@@ -1,0 +1,120 @@
+name: marketalert
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+x-backend: &backend
+  build: ./backend
+  environment:
+    DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+    APP_ORIGIN: ${APP_ORIGIN:-http://localhost:8080}
+    WEBHOOK_ENCRYPTION_KEY_FILE: ${WEBHOOK_ENCRYPTION_KEY_FILE:-/run/secrets/webhook_key}
+    WEBHOOK_KEY_VERSION: ${WEBHOOK_KEY_VERSION:-1}
+    ENABLED_MARKETS: ${ENABLED_MARKETS:-}
+    DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Australia/Brisbane}
+    MAX_ACTIVE_ALERTS_PER_USER: ${MAX_ACTIVE_ALERTS_PER_USER:-100}
+    MAX_STREAMS: ${MAX_STREAMS:-100}
+    DELIVERY_CONCURRENCY: ${DELIVERY_CONCURRENCY:-6}
+    MAX_NOTIFICATION_ATTEMPTS: ${MAX_NOTIFICATION_ATTEMPTS:-8}
+    HISTORY_DAYS: ${HISTORY_DAYS:-90}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  secrets: [webhook_key]
+  networks: [private, egress]
+  security_opt: [no-new-privileges:true]
+  logging: *logging
+  init: true
+  mem_limit: 400m
+
+services:
+  db:
+    image: postgres:17.12-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: alerts_admin
+      POSTGRES_DB: alerts
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD}
+      MARKETALERT_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./deploy/init-db.sh:/docker-entrypoint-initdb.d/01-marketalert.sh:ro
+    networks: [private]
+    logging: *logging
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U alerts_admin -d alerts"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  migrate:
+    <<: *backend
+    profiles: [deploy]
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL}
+    secrets: []
+    command: [alembic, upgrade, head]
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    <<: *backend
+    restart: unless-stopped
+    networks:
+      private:
+        aliases: [marketalert-api-private]
+      egress: {}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/api', timeout=3)"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+  worker:
+    <<: *backend
+    restart: unless-stopped
+    stop_grace_period: 35s
+    command: [python, -m, app.workers.monitor]
+    depends_on:
+      db:
+        condition: service_healthy
+  caddy:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      CADDY_SITE: ${CADDY_SITE:-http://localhost:8080}
+      CADDY_TLS_MODE: ${CADDY_TLS_MODE:-marketalert_default_tls}
+      CADDY_DEFAULT_SNI: ${CADDY_DEFAULT_SNI:-localhost}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      private:
+        ipv4_address: 10.76.32.2
+      egress: {}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: *logging
+    mem_limit: 192m
+
+networks:
+  private:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.76.32.0/24
+          # Keep automatic assignments clear of Caddy's static address.
+          ip_range: 10.76.32.128/25
+  egress: {}
+volumes:
+  postgres:
+  caddy_data:
+  caddy_config:
+secrets:
+  webhook_key:
+    file: ${WEBHOOK_KEY_HOST_FILE:-./.secrets/webhook_key}
